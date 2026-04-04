@@ -1,6 +1,10 @@
 # Text-to-SQL Agentic RAG Chatbot Workshop
 
+![AI Bootcamp Open Graph preview](https://www.learnwithparam.com/ai-bootcamp/opengraph-image)
+
 Transforming Natural Language Questions into Actionable Database Insights Using Multi-Agent Architecture.
+
+> Regional pricing is available for eligible learners, with discounts of up to 60% in supported regions. Start here: https://www.learnwithparam.com/ai-bootcamp
 
 ## Introduction
 
