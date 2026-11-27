@@ -1,5 +1,9 @@
 # Text-to-SQL Agentic RAG Chatbot Workshop
 
+> **This repository has moved.** The same agent, rebuilt in TypeScript, is now the
+> [marketplace analyst in ai-bootcamp](https://github.com/learnwithparam/ai-bootcamp/tree/main/13-marketplace-analyst).
+> This repository is archived and no longer updated.
+
 ![AI Bootcamp Open Graph preview](https://www.learnwithparam.com/ai-bootcamp/opengraph-image)
 
 Transforming Natural Language Questions into Actionable Database Insights Using Multi-Agent Architecture.
