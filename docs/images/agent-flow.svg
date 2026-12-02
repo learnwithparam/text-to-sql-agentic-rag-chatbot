@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="300" viewBox="0 0 880 300" font-family="Helvetica, Arial, sans-serif" font-size="14">
+  <title>The question goes through guardrails, checked examples and the SQL writer. You approve the SQL. It runs on a read-only database, and the agent answers with a chart.</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect width="880" height="300" fill="#ffffff"/>
+  <g stroke="#475569" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <line x1="110" y1="80" x2="140" y2="80"/>
+    <line x1="250" y1="80" x2="280" y2="80"/>
+    <line x1="390" y1="80" x2="420" y2="80"/>
+    <line x1="530" y1="80" x2="560" y2="80"/>
+    <line x1="670" y1="80" x2="700" y2="80"/>
+    <line x1="790" y1="110" x2="790" y2="190"/>
+    <path d="M720,110 L720,150 L615,150 L615,113"/>
+  </g>
+  <g stroke-width="2">
+    <rect x="10" y="50" width="100" height="60" rx="10" fill="#f1f5f9" stroke="#475569"/>
+    <rect x="140" y="50" width="110" height="60" rx="10" fill="#e0f2fe" stroke="#0369a1"/>
+    <rect x="280" y="50" width="110" height="60" rx="10" fill="#e0f2fe" stroke="#0369a1"/>
+    <rect x="420" y="50" width="110" height="60" rx="10" fill="#e0f2fe" stroke="#0369a1"/>
+    <rect x="560" y="50" width="110" height="60" rx="10" fill="#fef3c7" stroke="#b45309"/>
+    <rect x="700" y="50" width="110" height="60" rx="10" fill="#dcfce7" stroke="#15803d"/>
+    <rect x="700" y="190" width="170" height="60" rx="10" fill="#e0f2fe" stroke="#0369a1"/>
+  </g>
+  <g fill="#0f172a" text-anchor="middle">
+    <text x="60" y="78">Your</text>
+    <text x="60" y="96">question</text>
+    <text x="195" y="78">1. On topic?</text>
+    <text x="195" y="96">guardrails</text>
+    <text x="335" y="78">2. Checked</text>
+    <text x="335" y="96">examples</text>
+    <text x="475" y="78">3. Write</text>
+    <text x="475" y="96">SQL</text>
+    <text x="615" y="78">4. You approve</text>
+    <text x="615" y="96">or reject</text>
+    <text x="755" y="78">5. Run on a</text>
+    <text x="755" y="96">read-only DB</text>
+    <text x="785" y="218">6. Answer and</text>
+    <text x="785" y="236">chart</text>
+  </g>
+  <g fill="#b91c1c" text-anchor="middle" font-size="13">
+    <text x="615" y="180">SQL error? The agent</text>
+    <text x="615" y="196">writes a fix, and you</text>
+    <text x="615" y="212">approve again</text>
+  </g>
+  <text x="440" y="285" text-anchor="middle" fill="#475569" font-size="13">Nothing touches the database until you click Approve. The database refuses any write.</text>
+</svg>

@@ -1,31 +1,29 @@
-# Text-to-SQL Agentic RAG Chatbot Workshop
+# Text-to-SQL agentic RAG chatbot
 
-Transforming Natural Language Questions into Actionable Database Insights Using Multi-Agent Architecture.
+Teaching material. A learner must be able to clone it and run it.
 
-**This is teaching material, not a product.** The bar is that a learner can clone it and run it.
-Optimise for a working first command and a clear error when something is missing, not for architecture.
-
-## Running it
-
+## Commands
 ```bash
-make help
-make install
-make dev
-make run
+make setup         # install packages, create .env
+make sample-data   # build sample.db, no Kaggle needed
+make setup-data    # download the Kaggle data, build ecommerce.db
+make test          # offline tests with a fake model
+make check         # the offline gate, must print "check: 0 problems"
+make run           # chat app on port 8000
+make verify        # paid run on real models, for a maintainer
 ```
 
-All targets: `help`, `install`, `setup-data`, `dev`, `run`, `clean`, `test-notebook`, `run-notebook`, `validate-notebook`.
-
-Python project (`pyproject.toml`). Use the repo's own virtualenv; never install into the system
-interpreter.
+## Layout
+- `text2sql_agent.py`: the LangGraph agent and the command line.
+- `app.py`: the Chainlit chat with Approve and Reject buttons.
+- `multi-agent-chatbot.ipynb`: the lesson, step by step.
+- `checked_queries.json`: checked question and SQL pairs, found by keywords.
+- `llm.py`, `scripts/check.py`, `scripts/verify.py`, `.github/workflows/check.yml`: copied from the workshop kit. Do not edit them here.
 
 ## Rules
-
-- **Never break the first-run path.** A learner hitting an error in step one abandons the workshop.
-  If you change setup, run it from a clean clone before calling it done.
-- **Explanations belong in the README and in notebook prose**, not in long code comments. The code is
-  the lesson; it should read as the clearest version of the idea.
-- **No em dashes** in prose, per the house rules in
-  `/Users/param/.claude/skills/lwp-shared/house-rules.md`.
-- **Pin what you can.** A workshop that worked last term and breaks this term because an upstream
-  package moved is the most common failure here.
+- Every model call goes through `llm.py`. Only `llm.py` names a model.
+- No SQL runs before a person approves it. The database opens read only.
+- Never run code that a model wrote.
+- Plain English, grade 6, no em dashes.
+- Notebook outputs in git come only from `make verify`.
+- Pin what you can, and test the first-run path from a clean clone.

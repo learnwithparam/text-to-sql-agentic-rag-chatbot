@@ -1,219 +1,118 @@
-"""
-Chainlit Frontend for Text2SQL Chatbot with Graph Visualization and LangGraph Debugging
-"""
+"""Chainlit chat for the Text-to-SQL agent. Every SQL query waits for your Approve or Reject click."""
 
-import chainlit as cl
-from text2sql_agent import process_question_stream, generate_graph_visualization
 import json
 
-##Generate workflow diagram once at module load (optional)
-##Uncomment the lines below if you want to generate the diagram:
-try:
-    workflow_diagram_path = generate_graph_visualization("text2sql_workflow.png")
-    if workflow_diagram_path:
-        print(f"✅ Workflow diagram generated: {workflow_diagram_path}")
-except Exception as e:
-    print(f"⚠️ Warning: Could not generate workflow diagram: {e}")
+import chainlit as cl
+import plotly.graph_objects as go
+from langgraph.types import Command
 
-# Set page configuration
+from text2sql_agent import MAX_ATTEMPTS, final_state, new_config, pending_sql, stream_steps
+
+STEP_NAMES = {
+    "guardrails_agent": "🛡️ Guardrails Check",
+    "find_examples": "📚 Find Checked Examples",
+    "sql_agent": "📝 Generate SQL Query",
+    "approve_sql": "✋ Wait for Approval",
+    "execute_sql": "⚙️ Execute SQL Query",
+    "error_agent": "🔧 Handle Error",
+    "analysis_agent": "💬 Generate Answer",
+    "decide_graph_need": "📊 Decide Graph Need",
+    "draw_chart": "📈 Draw Chart",
+}
+
+WELCOME = """👋 Welcome to the Text2SQL E-commerce Assistant!
+
+Ask a question about orders, customers, products, payments, reviews or sellers.
+I write the SQL, show it to you, and run it only after you click **Approve**.
+
+**Example questions:**
+- How many orders were delivered?
+- What are the top 5 product categories by sales?
+- What's the average review score?
+- Which sellers have the most orders?"""
+
+
+def describe(node: str, output: dict) -> str:
+    if node == "guardrails_agent":
+        status = "✅ In Scope" if output.get("is_in_scope") else "❌ Out of Scope"
+        return f"**Status:** {status}\n**Reasoning:** {output.get('guardrails_reason', '')}"
+    if node == "find_examples":
+        found = output.get("examples", [])
+        return "\n".join(f"- {e['question']}" for e in found) or "No checked example matched."
+    if node in ("sql_agent", "error_agent"):
+        return f"**Reasoning:** {output.get('sql_reason', '')}\n\n```sql\n{output.get('sql_query', '')}\n```"
+    if node == "approve_sql":
+        return "✅ Approved" if output.get("approved") else "❌ Rejected"
+    if node == "execute_sql":
+        if output.get("error"):
+            return f"❌ **Error:**\n```\n{output['error']}\n```"
+        return f"**Query Results:**\n```json\n{output.get('query_result', '')[:500]}\n```"
+    if node == "analysis_agent":
+        return output.get("final_answer", "")
+    if node == "decide_graph_need":
+        if output.get("needs_graph"):
+            return f"✅ **{output['graph_type'].title()} chart**\n**Reasoning:** {output.get('graph_reason', '')}"
+        return f"ℹ️ No chart needed.\n**Reasoning:** {output.get('graph_reason', '')}"
+    if node == "draw_chart":
+        return "✅ Chart drawn" if output.get("graph_json") else f"⚠️ {output.get('graph_reason', '')}"
+    return ""
+
+
+async def show_steps(graph_input, config: dict, parent: cl.Step) -> None:
+    steps = {}
+    async for event in stream_steps(graph_input, config):
+        node = event["node"]
+        if event["type"] == "node_start":
+            steps[node] = cl.Step(name=STEP_NAMES.get(node, node), type="tool", parent_id=parent.id)
+            await steps[node].send()
+        elif node in steps:
+            steps[node].output = describe(node, event["output"])
+            await steps[node].update()
+
+
+async def ask_for_approval(pending: dict) -> bool:
+    answer = await cl.AskActionMessage(
+        content=f"I want to run this SQL. It can only read data.\n\n```sql\n{pending['sql']}\n```",
+        actions=[
+            cl.Action(name="approve", payload={"approved": True}, label="✅ Approve"),
+            cl.Action(name="reject", payload={"approved": False}, label="❌ Reject"),
+        ],
+        timeout=600,
+    ).send()
+    return bool(answer and answer["payload"].get("approved"))
+
+
 @cl.on_chat_start
 async def start():
-    """Initialize the chat session"""
-    
-    await cl.Message(
-        content="👋 Welcome to the Text2SQL E-commerce Assistant!\n\n"
-                "I can help you query the e-commerce database using natural language. "
-                "Just ask me questions about:\n"
-                "- Orders and their status\n"
-                "- Customers and their locations\n"
-                "- Products and categories\n"
-                "- Payments and transactions\n"
-                "- Reviews and ratings\n"
-                "- Sellers and their information\n\n"
-                "**Example questions:**\n"
-                "- How many orders were delivered?\n"
-                "- What are the top 5 product categories by sales?\n"
-                "- Show me orders from São Paulo\n"
-                "- What's the average review score?\n"
-                "- Which sellers have the most orders?\n\n"
-                "Go ahead and ask me anything! 🚀"
-    ).send()
+    await cl.Message(content=WELCOME).send()
 
 
 @cl.on_message
 async def main(message: cl.Message):
-    """Handle incoming messages with debugging visualization"""
-    
-    user_question = message.content
-    
-    # Create main processing step
-    async with cl.Step(name="🤖 Agent Workflow", type="llm") as workflow_step:
-        
-        # Dictionary to hold step references
-        node_steps = {}
-        final_result = None
-        
-        try:
-            # Stream through the agent execution
-            async for event in process_question_stream(user_question):
-                event_type = event.get("type")
-                
-                # Handle node start
-                if event_type == "node_start":
-                    node_name = event["node"]
-                    node_display_names = {
-                        "guardrails_agent": "🛡️ Guardrails Check",
-                        "sql_agent": "📝 Generate SQL Query",
-                        "execute_sql": "⚙️ Execute SQL Query",
-                        "analysis_agent": "💬 Generate Answer",
-                        "error_agent": "🔧 Handle Error",
-                        "decide_graph_need": "📊 Decide Graph Need",
-                        "viz_agent": "📈 Generate Graph"
-                    }
-                    
-                    display_name = node_display_names.get(node_name, node_name)
-                    
-                    # Create a step for this node
-                    node_step = cl.Step(
-                        name=display_name,
-                        type="tool",
-                        parent_id=workflow_step.id
-                    )
-                    await node_step.send()
-                    node_steps[node_name] = node_step
-                
-                # Handle node end
-                elif event_type == "node_end":
-                    node_name = event["node"]
-                    output = event["output"]
-                    state = event["state"]
-                    
-                    if node_name in node_steps:
-                        node_step = node_steps[node_name]
-                        
-                        # Format output based on node type
-                        output_text = ""
-                        
-                        if node_name == "guardrails_agent":
-                            reason = output.get("guardrails_reason", "No reasoning provided.")
-                            is_scope = output.get("is_in_scope", False)
-                            status = "✅ In Scope" if is_scope else "❌ Out of Scope"
-                            output_text = f"**Status:** {status}\n**Reasoning:** {reason}"
+    config = new_config()
+    graph_input = {"question": message.content, "iteration": 0}
 
-                        elif node_name == "sql_agent":
-                            sql = output.get("sql_query", "")
-                            reason = output.get("sql_reason", "")
-                            output_text = f"**Reasoning:** {reason}\n\n**Generated SQL Query:**\n```sql\n{sql}\n```"
-                        
-                        elif node_name == "execute_sql":
-                            if output.get("error"):
-                                output_text = f"❌ **Error:**\n```\n{output['error']}\n```"
-                            else:
-                                result = output.get("query_result", "")
-                                # Truncate long results for display
-                                if len(result) > 500:
-                                    result = result[:500] + "\n... (truncated)"
-                                output_text = f"**Query Results:**\n```json\n{result}\n```"
-                        
-                        elif node_name == "analysis_agent":
-                            answer = output.get("final_answer", "")
-                            output_text = f"**Answer:**\n{answer}"
-                        
-                        elif node_name == "error_agent":
-                            corrected = output.get("sql_query", "")
-                            iteration = output.get("iteration", 0)
-                            output_text = f"**Corrected SQL (Attempt {iteration}):**\n```sql\n{corrected}\n```"
-                        
-                        elif node_name == "decide_graph_need":
-                            needs_graph = output.get("needs_graph", False)
-                            graph_type = output.get("graph_type", "")
-                            reason = output.get("graph_reason", "")
-                            if needs_graph:
-                                output_text = f"✅ **Graph Needed:** {graph_type.upper()} chart\n**Reasoning:** {reason}"
-                            else:
-                                output_text = f"ℹ️ **No graph needed** for this query\n**Reasoning:** {reason}"
-                        
-                        elif node_name == "viz_agent":
-                            has_graph = bool(output.get("graph_json"))
-                            if has_graph:
-                                output_text = "✅ Graph generated successfully"
-                            else:
-                                output_text = "⚠️ Graph generation skipped"
-                        
-                        # Update the step with output
-                        node_step.output = output_text
-                        await node_step.update()
-                
-                # Handle final result
-                elif event_type == "final":
-                    final_result = event["result"]
-                
-                # Handle errors
-                elif event_type == "error":
-                    error_msg = event["error"]
-                    workflow_step.output = f"❌ **Error:** {error_msg}"
-                    await workflow_step.update()
-                    return
-            
-            # Mark workflow as complete
-            workflow_step.output = "✅ Workflow completed successfully"
-            await workflow_step.update()
-        
-        except Exception as e:
-            workflow_step.output = f"❌ **Unexpected Error:** {str(e)}"
-            await workflow_step.update()
-            raise
-    
-    # Now send the final response outside the workflow step
-    if final_result:
-        # Build the response content
-        # Only show SQL query if it exists and is not empty
-        if final_result.get('sql_query') and final_result['sql_query'].strip():
-            response_content = f"""**Generated SQL Query:**
-```sql
-{final_result['sql_query']}
-```
+    for _ in range(MAX_ATTEMPTS + 1):
+        async with cl.Step(name="🤖 Agent Workflow", type="llm") as workflow_step:
+            try:
+                await show_steps(graph_input, config, workflow_step)
+            except Exception as error:
+                workflow_step.output = f"❌ **Error:** {error}"
+                await cl.Message(content=f"❌ {error}").send()
+                return
+        pending = pending_sql(config)
+        if pending is None:
+            break
+        graph_input = Command(resume=await ask_for_approval(pending))
 
-**Answer:**
-{final_result['final_answer']}
-"""
-        else:
-            # For greetings or out of scope messages, just show the answer
-            response_content = final_result['final_answer']
-        
-        # If there was an error, include it
-        if final_result.get('error'):
-            response_content += f"\n\n⚠️ **Note:** {final_result['error']}"
-        
-        # Send text response
-        await cl.Message(content=response_content).send()
-        
-        # Send graph if available - use Chainlit's native Plotly element
-        if final_result.get('needs_graph') and final_result.get('graph_json'):
-            # Send interactive Plotly visualization using Chainlit's Plotly element
-            import plotly.graph_objects as go
-            
-            # Parse the JSON back to a figure
-            fig = go.Figure(json.loads(final_result['graph_json']))
-            
-            graph_element = cl.Plotly(
-                name=f"{final_result.get('graph_type', 'chart')}_visualization",
-                figure=fig,
-                display="inline"
-            )
-            
-            await cl.Message(
-                content=f"📊 **Interactive Visualization ({final_result.get('graph_type', 'chart').title()} Chart)**\n\n*Hover over the chart for details, zoom, and pan!*",
-                elements=[graph_element]
-            ).send()
+    result = final_state(config)
+    answer = result.get("final_answer", "")
+    if result.get("approved") and result.get("sql_query"):
+        answer = f"**SQL Query:**\n```sql\n{result['sql_query']}\n```\n\n**Answer:**\n{answer}"
+    await cl.Message(content=answer).send()
 
-
-@cl.on_chat_end
-async def end():
-    """Handle chat end"""
-    await cl.Message(content="Thanks for using the Text2SQL Assistant! 👋").send()
-
-
-if __name__ == "__main__":
-    # Run with: chainlit run app.py
-    pass
+    if result.get("graph_json"):
+        chart = cl.Plotly(
+            name="chart", figure=go.Figure(json.loads(result["graph_json"])), display="inline"
+        )
+        await cl.Message(content="📊 Hover over the chart for details.", elements=[chart]).send()

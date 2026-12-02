@@ -1,39 +1,43 @@
-.PHONY: help install setup-data dev run clean
+.PHONY: help setup setup-data sample-data run ask notebook test check verify dev clean
 
-help: ## Show this help message
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
+NAME := text-to-sql-agentic-rag-chatbot
 
-install: ## Install dependencies using uv
-	@echo "📦 Installing dependencies..."
-	@uv sync
+help: ## Show the targets
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-setup-data: ## Initialize the database (downloads data if needed)
-	@echo "🗄️ Initializing data and database..."
-	@uv run python download_data.py
-	@uv run python db_init.py
+setup: ## Install packages and create .env from env.example
+	uv sync
+	@test -f .env || (cp env.example .env && echo "Created .env. Paste your ANTHROPIC_API_KEY into it.")
 
-dev: ## Run with Docker Compose
-	@echo "🐳 Starting Docker..."
-	@docker compose up --build
+setup-data: ## Download the Kaggle data (about 120 MB) and build ecommerce.db
+	uv run python download_data.py
+	uv run python db_init.py
 
-run: ## Run locally
-	@echo "🚀 Running Chainlit app locally..."
-	@uv run chainlit run app.py -w
+sample-data: ## Build sample.db, a tiny database with the same tables
+	uv run python sample_data.py
 
-clean: ## Clean up artifacts
-	@echo "🧹 Cleaning up..."
-	@rm -rf .venv
-	@find . -type d -name "__pycache__" -exec rm -rf {} +
+run: ## Start the chat app at http://localhost:8000
+	uv run chainlit run app.py --port 8000
 
-test-notebook: ## Run the notebook to verify it executes correctly
-	@echo "🧪 Testing notebook..."
-	@uv run jupyter nbconvert --to notebook --execute --stdout multi-agent-chatbot.ipynb > /dev/null
+ask: ## Ask one question in the terminal: make ask Q="How many orders were delivered?"
+	uv run python text2sql_agent.py "$(Q)"
 
-run-notebook: ## Start JupyterLab
-	@echo "🚀 Starting JupyterLab..."
-	@uv run jupyter lab
+notebook: ## Open the notebook in JupyterLab
+	uv run jupyter lab multi-agent-chatbot.ipynb
 
-validate-notebook: ## Validate notebook format
-	@echo "🔍 Validating notebook..."
-	@uv run jupyter nbconvert --to notebook --stdout multi-agent-chatbot.ipynb > /dev/null
+test: ## Run the offline tests (no key needed)
+	uv run python -m unittest discover -s tests
 
+check: ## Run the offline gate
+	uv run python scripts/check.py
+
+verify: ## Run the notebook and scripts on real models (costs a little)
+	uv run python scripts/verify.py
+
+dev: ## Run the chat app in Docker at http://localhost:8000
+	docker compose up --build
+
+clean: ## Remove the virtual environment, caches and the Docker container
+	-docker compose down --rmi local
+	rm -rf .venv .chainlit .files
+	find . -type d -name "__pycache__" -prune -exec rm -rf {} +

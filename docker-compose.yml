@@ -1,6 +1,8 @@
 services:
   app:
     build: .
+    image: text-to-sql-agentic-rag-chatbot
+    container_name: text-to-sql-agentic-rag-chatbot
     ports:
       - "8000:8000"
     volumes:
@@ -9,7 +11,5 @@ services:
     env_file:
       - .env
     environment:
-      - HOST=0.0.0.0
-      - WATCH=true
-      - HEADLESS=true
-    command: uv run chainlit run app.py -w --host 0.0.0.0 --port 8000
+      - DB_PATH=${DB_PATH:-ecommerce.db}
+    command: uv run --no-dev chainlit run app.py -w --host 0.0.0.0 --port 8000
