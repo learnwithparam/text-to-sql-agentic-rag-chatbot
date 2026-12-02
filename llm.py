@@ -43,6 +43,10 @@ class SetupError(RuntimeError):
     pass
 
 
+class Refused(RuntimeError):
+    pass
+
+
 @dataclass
 class Usage:
     calls: int = 0
@@ -102,7 +106,11 @@ def chat(
     if schema:
         request["response_format"] = schema
     response = _send(litellm.completion, request)
-    message = response.choices[0].message
+    choice = response.choices[0]
+    message = choice.message
+    if choice.finish_reason == "content_filter":
+        why = getattr(message, "refusal", None) or "It gave no reason."
+        raise Refused(f"The model refused this request. {why}")
     calls = [
         ToolCall(call.id, call.function.name, json.loads(call.function.arguments or "{}"))
         for call in message.tool_calls or []

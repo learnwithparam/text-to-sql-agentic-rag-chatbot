@@ -1,0 +1,11 @@
+{
+  "name": "ask-sample-db",
+  "ok": true,
+  "date": "2026-12-03",
+  "models": [
+    "anthropic/claude-haiku-5-5"
+  ],
+  "calls": 3,
+  "cost_usd": 0.00036,
+  "error": ""
+}

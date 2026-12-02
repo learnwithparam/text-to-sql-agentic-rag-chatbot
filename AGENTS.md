@@ -24,5 +24,6 @@ make verify        # paid run on real models, for a maintainer
 - Every model call goes through `llm.py`. Only `llm.py` names a model.
 - No SQL runs before a person approves it. The database opens read only.
 - Never run code that a model wrote.
-- Plain English, grade 6, no em dashes. Clear notebook outputs before you commit.
+- Plain English, grade 6, no em dashes.
+- Notebook outputs in git come only from `make verify`.
 - Pin what you can, and test the first-run path from a clean clone.

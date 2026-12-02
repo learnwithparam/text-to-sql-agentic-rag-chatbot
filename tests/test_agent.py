@@ -43,7 +43,7 @@ class FakeModel:
             data = agent.ScopeCheck(is_in_scope=not greeting, is_greeting=greeting, reason="test")
         elif schema is agent.SqlDraft:
             sql = self.fix if "failed" in prompt and self.fix else self.sql
-            data = agent.SqlDraft(reasoning="test", sql_query=sql)
+            data = agent.SqlDraft(sql_notes="test", sql_query=sql)
         elif schema is agent.ChartPlan:
             data = agent.ChartPlan(
                 needs_graph=True, graph_type="bar", x_column="order_status", y_column="orders", reason="test"

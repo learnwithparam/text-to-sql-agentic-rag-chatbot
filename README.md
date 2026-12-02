@@ -114,6 +114,10 @@ A few words you will see:
 - **Interrupt**: a LangGraph call that pauses the graph and waits for a person.
 - **Checkpointer**: the part that saves a paused graph, so it can go on later.
 
+The real chat app. It shows the SQL and waits for your click before it touches the database.
+
+![The real chat app. It shows the SQL and waits for your click before it touches the database](docs/images/approve-sql.png)
+
 ## Lessons
 The notebook builds the agent one step at a time. The app and the command line use the same agent from `text2sql_agent.py`.
 

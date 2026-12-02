@@ -1,0 +1,11 @@
+{
+  "name": "multi-agent-chatbot",
+  "ok": true,
+  "date": "2026-12-03",
+  "models": [
+    "anthropic/claude-haiku-5-5"
+  ],
+  "calls": 11,
+  "cost_usd": 0.001699,
+  "error": ""
+}

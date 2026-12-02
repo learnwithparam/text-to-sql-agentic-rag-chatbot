@@ -123,7 +123,7 @@ class ScopeCheck(BaseModel):
 
 
 class SqlDraft(BaseModel):
-    reasoning: str
+    sql_notes: str
     sql_query: str
 
 
@@ -244,14 +244,14 @@ Guidelines:
 5. Add LIMIT 10 to queries that could return many rows, unless the user asks for another number.
 6. Dates are TEXT in ISO format, for example '2018-01-01'.
 
-In reasoning, say which tables you chose, how you join them, and which filters you apply."""
+In sql_notes, say which tables you chose, how you join them, and which filters you apply."""
 
     draft = llm.chat(
         prompt, system=AGENT_CONFIGS["sql_agent"]["system_prompt"], schema=SqlDraft
     ).data
     return {
         "sql_query": clean_sql(draft.sql_query),
-        "sql_reason": draft.reasoning,
+        "sql_reason": draft.sql_notes,
         "iteration": state.get("iteration", 0) + 1,
     }
 
@@ -311,14 +311,14 @@ Original question: {state["question"]}
 Failed SQL query: {state["sql_query"]}
 Error: {state["error"]}
 
-Write a corrected SQLite query that only reads data. In reasoning, say what was wrong."""
+Write a corrected SQLite query that only reads data. In sql_notes, say what was wrong."""
 
     draft = llm.chat(
         prompt, system=AGENT_CONFIGS["error_agent"]["system_prompt"], schema=SqlDraft
     ).data
     return {
         "sql_query": clean_sql(draft.sql_query),
-        "sql_reason": draft.reasoning,
+        "sql_reason": draft.sql_notes,
         "error": "",
         "iteration": state.get("iteration", 0) + 1,
     }
