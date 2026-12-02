@@ -1,0 +1,42 @@
+[
+  {
+    "question": "How many orders were delivered?",
+    "keywords": ["orders", "delivered", "status", "many", "count"],
+    "sql": "SELECT COUNT(*) AS delivered_orders FROM orders WHERE order_status = 'delivered';"
+  },
+  {
+    "question": "What are the top 5 product categories by sales?",
+    "keywords": ["top", "product", "products", "category", "categories", "sales", "revenue", "selling"],
+    "sql": "SELECT COALESCE(t.product_category_name_english, p.product_category_name) AS category, ROUND(SUM(oi.price), 2) AS sales FROM order_items oi JOIN products p ON p.product_id = oi.product_id LEFT JOIN product_category_name_translation t ON t.product_category_name = p.product_category_name GROUP BY category ORDER BY sales DESC LIMIT 5;"
+  },
+  {
+    "question": "What is the average review score?",
+    "keywords": ["review", "reviews", "score", "rating", "ratings", "average"],
+    "sql": "SELECT ROUND(AVG(review_score), 2) AS average_score FROM order_reviews;"
+  },
+  {
+    "question": "What is the total payment value per payment type?",
+    "keywords": ["payment", "payments", "type", "method", "value", "total", "paid"],
+    "sql": "SELECT payment_type, ROUND(SUM(payment_value), 2) AS total_value FROM order_payments GROUP BY payment_type ORDER BY total_value DESC;"
+  },
+  {
+    "question": "How many customers are in each state?",
+    "keywords": ["customers", "customer", "state", "states", "location", "distribution"],
+    "sql": "SELECT customer_state, COUNT(*) AS customers FROM customers GROUP BY customer_state ORDER BY customers DESC LIMIT 10;"
+  },
+  {
+    "question": "Which sellers have the most orders?",
+    "keywords": ["sellers", "seller", "most", "best"],
+    "sql": "SELECT s.seller_id, s.seller_city, COUNT(DISTINCT oi.order_id) AS orders FROM order_items oi JOIN sellers s ON s.seller_id = oi.seller_id GROUP BY s.seller_id, s.seller_city ORDER BY orders DESC LIMIT 10;"
+  },
+  {
+    "question": "How many orders were placed each month?",
+    "keywords": ["month", "monthly", "trend", "placed", "time", "year"],
+    "sql": "SELECT substr(order_purchase_timestamp, 1, 7) AS month, COUNT(*) AS orders FROM orders GROUP BY month ORDER BY month;"
+  },
+  {
+    "question": "What is the average delivery time in days?",
+    "keywords": ["delivery", "days", "long", "average", "shipping", "late"],
+    "sql": "SELECT ROUND(AVG(julianday(order_delivered_customer_date) - julianday(order_purchase_timestamp)), 1) AS average_days FROM orders WHERE order_delivered_customer_date IS NOT NULL;"
+  }
+]

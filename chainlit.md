@@ -1,9 +1,7 @@
-# Welcome to the Text-to-SQL Workshop! 🚀
+# Text-to-SQL chat
 
-This is a demonstration of an Agentic RAG Chatbot that converts natural language to SQL.
+Ask a question about the shop data in plain words. The agent writes the SQL and shows it to you.
 
-## Features
-- **Guardrails**: Ensures queries are relevant.
-- **SQL Generation**: Converts text to SQL.
-- **Auto-Correction**: Fixes SQL errors automatically.
-- **Visualization**: Generates charts when appropriate.
+Nothing runs until you click **Approve**. The database opens read only, so it can never change.
+
+Click a step to see what the agent did. You can see the SQL, the rows and the reasons it gave.

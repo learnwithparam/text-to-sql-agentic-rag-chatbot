@@ -1,0 +1,8 @@
+# The paid proof. It builds the tiny sample database, then asks one question
+# with --yes, which approves the SQL without a person.
+[[run]]
+name = "ask-sample-db"
+command = ["sh", "-c", "python sample_data.py && DB_PATH=sample.db python text2sql_agent.py --yes 'How many orders were delivered?'"]
+stdin = ""
+expect = "(?i)SQL: SELECT.*Answer: .*\\b(6|six)\\b.*Model calls:"
+timeout = 300

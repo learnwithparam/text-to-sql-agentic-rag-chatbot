@@ -1,27 +1,27 @@
-"""
-Text2SQL Agent using LangGraph
-This module implements an Agentic system for converting natural language to SQL queries and also generates graphs.
-"""
+"""A LangGraph agent that turns a question into SQL, waits for your approval, runs it read only, and answers."""
 
-import os
-import sqlite3
-from typing import TypedDict
-from langgraph.graph import StateGraph, END
-from litellm import completion
+import llm
+
+import argparse
 import json
+import os
+import re
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Literal, TypedDict
+
 import pandas as pd
-import dotenv
+import plotly.express as px
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, StateGraph
+from langgraph.types import Command, interrupt
+from pydantic import BaseModel
 
-# Load environment variables
-dotenv.load_dotenv()
+DB_PATH = os.getenv("DB_PATH") or "ecommerce.db"
+CHECKED_QUERIES = json.loads((Path(__file__).parent / "checked_queries.json").read_text())
+MAX_ATTEMPTS = 3
 
-# Configuration
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gpt-4o-mini")
-DB_PATH = "ecommerce.db"
-
-# NOTE: Educational Comment
-# This schema info is crucial for the LLM to understand the database structure.
-# In a real-world scenario, this might be dynamically generated from the database.
 SCHEMA_INFO = """
 Database Schema for E-commerce System:
 
@@ -96,25 +96,44 @@ Database Schema for E-commerce System:
    - product_category_name_english (TEXT): Category name in English
 """
 
-
-class AgentState(TypedDict):
-    """State of the agent workflow"""
+class AgentState(TypedDict, total=False):
     question: str
+    is_in_scope: bool
+    guardrails_reason: str
+    examples: list[dict]
     sql_query: str
+    sql_reason: str
+    approved: bool
     query_result: str
-    final_answer: str
     error: str
     iteration: int
+    final_answer: str
     needs_graph: bool
     graph_type: str
-    graph_json: str  # Plotly figure JSON for Chainlit
-    is_in_scope: bool  # Whether the question is about e-commerce data
-    guardrails_reason: str # Reasoning for scope decision
-    sql_reason: str # Reasoning for SQL generation
-    graph_reason: str # Reasoning for graph requirement
+    x_column: str
+    y_column: str
+    graph_reason: str
+    graph_json: str
 
 
-# Agent configurations with different roles and personalities
+class ScopeCheck(BaseModel):
+    is_in_scope: bool
+    is_greeting: bool
+    reason: str
+
+
+class SqlDraft(BaseModel):
+    reasoning: str
+    sql_query: str
+
+
+class ChartPlan(BaseModel):
+    needs_graph: bool
+    graph_type: Literal["bar", "line", "pie", "scatter", "none"]
+    x_column: str
+    y_column: str
+    reason: str
+
 
 AGENT_CONFIGS = {
     "guardrails_agent": {
@@ -122,29 +141,37 @@ AGENT_CONFIGS = {
         "system_prompt": "You are a strict guardrails system that filters questions to ensure they are relevant to e-commerce data analysis or identifies greetings.",
     },
     "sql_agent": {
-        "role": "SQL Expert", 
-        "system_prompt": "You are a senior SQL developer specializing in e-commerce databases. Generate only valid SQLite queries without any formatting or explanation.",
+        "role": "SQL Expert",
+        "system_prompt": "You are a senior SQL developer specializing in e-commerce databases. You write valid SQLite queries that only read data.",
     },
     "analysis_agent": {
         "role": "Data Analyst",
         "system_prompt": "You are a helpful data analyst that explains database query results in natural language with clear insights.",
     },
-    "viz_agent": {
-        "role": "Visualization Specialist", 
-        "system_prompt": "You are a data visualization expert. Generate clean, executable Plotly code without any markdown formatting or explanations.",
+    "chart_agent": {
+        "role": "Visualization Specialist",
+        "system_prompt": "You are a data visualization expert. You decide if a chart helps and which columns it should use.",
     },
     "error_agent": {
         "role": "Error Recovery Specialist",
-        "system_prompt": "You diagnose and fix SQL errors with expert knowledge of database schemas and query optimization.",
-    }
+        "system_prompt": "You diagnose and fix SQL errors with expert knowledge of database schemas.",
+    },
 }
 
+GREETING = (
+    "Hi! I am your e-commerce assistant. I can answer questions about orders, customers, "
+    "products, sellers, payments and reviews from 2016 to 2018. How can I help you today?"
+)
+OUT_OF_SCOPE = (
+    "Sorry, that question is outside what I can answer. I can only answer questions about the "
+    "e-commerce data: customers, orders, products, sellers, payments, reviews and delivery."
+)
+REJECTED = "You rejected the SQL, so nothing ran. Try asking the question in other words."
 
-def guardrails_agent(state: AgentState) -> AgentState:
-    """Check if the question is within scope (e-commerce related)"""
-    question = state["question"]
-    
-    prompt = f"""You are a guardrails system for an e-commerce database chatbot. Your job is to determine if a user's question is related to e-commerce data, if it's a greeting, or if it's out of scope.
+
+def guardrails_agent(state: AgentState) -> dict:
+    """Check if the question is about the e-commerce data, a greeting, or out of scope."""
+    prompt = f"""Decide if a user's question is related to e-commerce data, if it's a greeting, or if it's out of scope.
 
 The chatbot has access to an e-commerce database with information about:
 - Customers and their locations
@@ -155,602 +182,344 @@ The chatbot has access to an e-commerce database with information about:
 - Reviews
 - Shipping and delivery information
 
-Examples of GREETING messages:
-- "Hi", "Hello", "Hey"
-- "Good morning", "Good afternoon"
-- "How are you?"
-- Any casual greeting or introduction
+Greetings: "Hi", "Hello", "Good morning", "How are you?"
+In scope: "How many orders were placed last month?", "What are the top selling products?",
+"Show me customer distribution by state", "Which sellers have the highest ratings?"
+Out of scope: personal questions, politics, general knowledge, jokes, the weather.
 
-Examples of IN-SCOPE questions:
-- "How many orders were placed last month?"
-- "What are the top selling products?"
-- "Show me customer distribution by state"
-- "What is the average order value?"
-- "Which sellers have the highest ratings?"
+If the question is a greeting, set is_greeting to true and is_in_scope to false.
+If the question is unclear but could relate to the e-commerce data, set is_in_scope to true.
 
-Examples of OUT-OF-SCOPE questions:
-- Personal questions (e.g., "What is my wife's name?", "Where do I live?")
-- Political questions (e.g., "Who should I vote for?", "What do you think about the president?")
-- General knowledge (e.g., "What is the capital of France?", "How does photosynthesis work?")
-- Unrelated topics (e.g., "Tell me a joke", "What's the weather like?")
+User question: {state["question"]}"""
 
-User Question: {question}
-
-Analyze the question and respond in JSON format:
-{{
-    "is_in_scope": true/false,
-    "is_greeting": true/false,
-    "reason": "brief explanation of why it is or isn't in scope or if it's a greeting"
-}}
-
-If the question is a greeting, mark is_greeting as true and is_in_scope as false.
-If the question is ambiguous but could potentially relate to the e-commerce data, mark it as in_scope."""
-
-    # NOTE: Educational Comment
-    # We use LiteLLM to handle the completion, which allows us to switch 
-    # between different providers (OpenAI, Anthropic, Gemini, etc.) easily 
-    # just by changing the model name in the .env file.
-    response = completion(
-        model=DEFAULT_MODEL,
-        messages=[
-            {"role": "system", "content": AGENT_CONFIGS["guardrails_agent"]["system_prompt"]},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0,
-        response_format={"type": "json_object"}
-    )
-    
-    result = json.loads(response.choices[0].message.content)
-    state["is_in_scope"] = result.get("is_in_scope", False)
-    state["guardrails_reason"] = result.get("reason", "No reasoning provided.")
-    is_greeting = result.get("is_greeting", False)
-    
-    # If it's a greeting, provide a welcome message
-    if is_greeting:
-        state["final_answer"] = "Hi! I am your e-commerce assistant. I can answer all the queries related to orders, customers, products, sellers, payments, and reviews between 2016-2018. How can I help you today?"
-        return state
-    
-    # If out of scope, set the final answer immediately
-    if not state["is_in_scope"]:
-        state["final_answer"] = "I apologize, but your question appears to be out of scope. I can only answer questions about the e-commerce data, including:\n\n- Customer information and locations\n- Orders and order status\n- Products and categories\n- Sellers and their performance\n- Payment information\n- Reviews and ratings\n- Shipping and delivery data\n\nPlease ask a question related to the e-commerce database."
-    
-    return state
+    check = llm.chat(
+        prompt, system=AGENT_CONFIGS["guardrails_agent"]["system_prompt"], schema=ScopeCheck
+    ).data
+    update = {
+        "is_in_scope": check.is_in_scope and not check.is_greeting,
+        "guardrails_reason": check.reason,
+    }
+    if check.is_greeting:
+        update["final_answer"] = GREETING
+    elif not check.is_in_scope:
+        update["final_answer"] = OUT_OF_SCOPE
+    return update
 
 
-def sql_agent(state: AgentState) -> AgentState:
-    """Generate SQL query from natural language question"""
-    question = state["question"]
-    iteration = state.get("iteration", 0)
-    
-    prompt = f"""You are a SQL expert. Convert the following natural language question into a valid SQLite query.
+def match_examples(question: str, limit: int = 2) -> list[dict]:
+    """Find the checked queries that share the most keywords with the question."""
+    words = set(re.findall(r"[a-z]+", question.lower()))
+    scored = [(len(words & set(example["keywords"])), example) for example in CHECKED_QUERIES]
+    best = sorted((pair for pair in scored if pair[0]), key=lambda pair: -pair[0])
+    return [example for _, example in best[:limit]]
+
+
+def find_examples(state: AgentState) -> dict:
+    """Retrieve checked question and SQL pairs before any SQL is written."""
+    return {"examples": match_examples(state["question"])}
+
+
+def format_examples(examples: list[dict]) -> str:
+    if not examples:
+        return "No checked example matches this question."
+    pairs = [f"Question: {e['question']}\nSQL: {e['sql']}" for e in examples]
+    return "Checked examples. Each one ran on this database. Reuse their joins and columns when they fit.\n\n" + "\n\n".join(pairs)
+
+
+def sql_agent(state: AgentState) -> dict:
+    """Write SQL for the question, using the schema and the checked examples."""
+    prompt = f"""Convert the following question into a valid SQLite query.
 
 {SCHEMA_INFO}
 
-Question: {question}
+{format_examples(state.get("examples", []))}
 
-Important Guidelines:
-1. Use only the tables and columns mentioned in the schema
-2. Use proper JOIN clauses when querying multiple tables
-3. Return the output in JSON format with "sql_query" and "reasoning" fields
-4. If the question contains multiple sub-questions, generate separate SQL queries separated by semicolons
-5. Use aggregate functions (COUNT, SUM, AVG, etc.) appropriately
-6. Add LIMIT clauses for queries that might return many rows (default LIMIT 10 unless user specifies)
-7. Use proper WHERE clauses to filter data
-8. For date comparisons, remember the dates are stored as TEXT in ISO format string (e.g. '2022-01-01')
-9. Each SQL statement should be on its own line for clarity when multiple queries are needed
+Question: {state["question"]}
 
-Analyze the user's request and database schema, then generate the SQL.
+Guidelines:
+1. Use only the tables and columns in the schema.
+2. Use JOIN clauses when you need more than one table.
+3. Only read data. Never write, change or delete anything.
+4. If the question has several parts, write one statement per part, separated by semicolons.
+5. Add LIMIT 10 to queries that could return many rows, unless the user asks for another number.
+6. Dates are TEXT in ISO format, for example '2018-01-01'.
 
-Respond in JSON format:
-{{
-    "reasoning": "Explain your thought process: which tables you chose and why, how you are joining them, and any filters applied.",
-    "sql_query": "SELECT ..."
-}}
-"""
+In reasoning, say which tables you chose, how you join them, and which filters you apply."""
 
-    response = completion(
-        model=DEFAULT_MODEL,
-        messages=[
-            {"role": "system", "content": AGENT_CONFIGS["sql_agent"]["system_prompt"]},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0,
-        response_format={"type": "json_object"}
-    )
-    
-    result = json.loads(response.choices[0].message.content)
-    sql_query = result.get("sql_query", "").strip()
-    reasoning = result.get("reasoning", "No reasoning provided.")
-    
-    # Remove markdown code blocks if present (just in case)
-    sql_query = sql_query.replace("```sql", "").replace("```", "").strip()
-    
-    state["sql_query"] = sql_query
-    state["sql_reason"] = reasoning
-    state["iteration"] = iteration + 1
-    
-    return state
+    draft = llm.chat(
+        prompt, system=AGENT_CONFIGS["sql_agent"]["system_prompt"], schema=SqlDraft
+    ).data
+    return {
+        "sql_query": clean_sql(draft.sql_query),
+        "sql_reason": draft.reasoning,
+        "iteration": state.get("iteration", 0) + 1,
+    }
 
 
-def execute_sql(state: AgentState) -> AgentState:
-    """Execute the generated SQL query (handles multiple queries if present)"""
-    sql_query = state["sql_query"]
-    
+def clean_sql(sql: str) -> str:
+    return sql.replace("```sql", "").replace("```", "").strip()
+
+
+def approve_sql(state: AgentState) -> dict:
+    """Pause the graph. A person reads the SQL and says yes or no before anything runs."""
+    approved = interrupt({"sql": state["sql_query"], "reason": state.get("sql_reason", "")})
+    if approved:
+        return {"approved": True}
+    return {"approved": False, "final_answer": REJECTED}
+
+
+def connect_read_only(path: str | None = None) -> sqlite3.Connection:
+    """Open the database so that any write fails."""
+    path = Path(path or DB_PATH)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No database at {path}. Run: make setup-data  (or make sample-data for a tiny one)"
+        )
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def execute_sql(state: AgentState) -> dict:
+    """Run the approved SQL on a read-only connection."""
+    statements = [s.strip() for s in state["sql_query"].split(";") if s.strip()]
+    results = []
+    connection = connect_read_only()
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        
-        # Split multiple SQL statements (separated by semicolons)
-        # Remove empty statements and strip whitespace
-        sql_statements = [stmt.strip() for stmt in sql_query.split(';') if stmt.strip()]
-        
-        all_results = []
-        
-        # Execute each statement separately
-        for i, statement in enumerate(sql_statements):
-            cursor.execute(statement)
-            
-            # Fetch results for this statement
-            results = cursor.fetchall()
-            
-            if results:
-                column_names = [description[0] for description in cursor.description]
-                
-                # Convert to list of dictionaries
-                formatted_results = []
-                for row in results[:100]:  # Limit to 100 rows per query
-                    formatted_results.append(dict(zip(column_names, row)))
-                
-                # If multiple queries, label them
-                if len(sql_statements) > 1:
-                    all_results.append({
-                        f"query_{i+1}": formatted_results,
-                        f"query_{i+1}_sql": statement
-                    })
-                else:
-                    all_results = formatted_results
-        
-        conn.close()
-        
-        # Format results
-        if not all_results:
-            state["query_result"] = "No results found."
-        else:
-            state["query_result"] = json.dumps(all_results, indent=2)
-        
-        state["error"] = ""
-        
-    except Exception as e:
-        state["error"] = f"SQL Execution Error: {str(e)}"
-        state["query_result"] = ""
-    
-    return state
+        for statement in statements:
+            cursor = connection.execute(statement)
+            columns = [d[0] for d in cursor.description or []]
+            rows = [dict(zip(columns, row)) for row in cursor.fetchmany(100)]
+            results.append({"sql": statement, "rows": rows})
+    except sqlite3.Error as error:
+        return {"error": f"SQL Execution Error: {error}", "query_result": ""}
+    finally:
+        connection.close()
 
-def error_agent(state: AgentState) -> AgentState:
-    """Handle errors and attempt to fix the SQL query"""
-    error = state["error"]
-    sql_query = state["sql_query"]
-    question = state["question"]
-    iteration = state.get("iteration", 0)
-    
-    # If we've tried too many times, give up
-    if iteration > 3:
-        state["final_answer"] = f"I apologize, but I'm having trouble generating a correct SQL query for your question. Error: {error}"
-        return state
-    
+    if not any(r["rows"] for r in results):
+        return {"error": "", "query_result": "No results found."}
+    if len(results) == 1:
+        return {"error": "", "query_result": json.dumps(results[0]["rows"], indent=2)}
+    return {"error": "", "query_result": json.dumps(results, indent=2)}
+
+
+def error_agent(state: AgentState) -> dict:
+    """Ask the model to fix SQL that failed. The fix goes back to a person for approval."""
     prompt = f"""The following SQL query failed with an error. Please fix it.
 
 {SCHEMA_INFO}
 
-Original Question: {question}
+Original question: {state["question"]}
+Failed SQL query: {state["sql_query"]}
+Error: {state["error"]}
 
-Failed SQL Query: {sql_query}
+Write a corrected SQLite query that only reads data. In reasoning, say what was wrong."""
 
-Error: {error}
-
-Generate a corrected SQL query that will work. Return ONLY the SQL query without any explanation or markdown formatting:"""
-
-    response = completion(
-        model=DEFAULT_MODEL,
-        messages=[
-            {"role": "system", "content": AGENT_CONFIGS["error_agent"]["system_prompt"]},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0
-    )
-    
-    corrected_query = response.choices[0].message.content.strip()
-    corrected_query = corrected_query.replace("```sql", "").replace("```", "").strip()
-    
-    state["sql_query"] = corrected_query
-    state["error"] = ""  # Clear the error for retry
-    state["iteration"] = iteration + 1  # Increment iteration counter
-    
-    return state
+    draft = llm.chat(
+        prompt, system=AGENT_CONFIGS["error_agent"]["system_prompt"], schema=SqlDraft
+    ).data
+    return {
+        "sql_query": clean_sql(draft.sql_query),
+        "sql_reason": draft.reasoning,
+        "error": "",
+        "iteration": state.get("iteration", 0) + 1,
+    }
 
 
-def analysis_agent(state: AgentState) -> AgentState:
-    """Generate natural language answer from query results"""
-    question = state["question"]
-    sql_query = state["sql_query"]
-    query_result = state["query_result"]
-    
-    prompt = f"""You are a helpful assistant that explains database query results in natural language.
-
-Original Question: {question}
-
-SQL Query Used: {sql_query}
-
-Query Results:
-{query_result}
-
-Please provide a clear, concise answer to the original question based on the query results.
-Format the answer in a user-friendly way. If the results contain numbers, present them clearly.
-If there are multiple queries/results (for multi-part questions), address each part of the question separately.
-Use bullet points or numbered lists for multiple answers.
-
-Answer:"""
-
-    response = completion(
-        model=DEFAULT_MODEL,
-        messages=[
-            {"role": "system", "content": AGENT_CONFIGS["analysis_agent"]["system_prompt"]},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0.7
-    )
-    
-    final_answer = response.choices[0].message.content.strip()
-    state["final_answer"] = final_answer
-    
-    return state
-
-
-def decide_graph_need(state: AgentState) -> AgentState:
-    """Decide if a graph visualization would be helpful for the query"""
-    question = state["question"]
-    query_result = state["query_result"]
-    
-    # If no results or error, no graph needed
-    if not query_result or query_result == "No results found." or state.get("error"):
-        state["needs_graph"] = False
-        state["graph_type"] = ""
-        return state
-    
-    prompt = f"""Analyze the following question and query results to determine if a graph visualization would be helpful.
-
-Question: {question}
-
-Query Results Sample:
-{query_result[:500]}...
-
-Determine:
-1. Would a graph be helpful for this data? (YES/NO)
-2. If yes, what type of graph? (bar, line, pie, scatter)
-
-Consider:
-- Trends over time → line chart
-- Comparisons between categories → bar chart
-- Proportions/percentages → pie chart
-- Correlations → scatter plot
-- Simple counts or single values → NO graph needed
-
-Respond in JSON format:
-{{"needs_graph": true/false, "graph_type": "bar/line/pie/scatter/none", "reason": "brief explanation"}}
-"""
-
-    response = completion(
-        model=DEFAULT_MODEL,
-        messages=[
-            {"role": "system", "content": "You are a data visualization expert. Analyze queries and determine if visualization would add value."},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0,
-        response_format={"type": "json_object"}
-    )
-    
-    decision = json.loads(response.choices[0].message.content)
-    state["needs_graph"] = decision.get("needs_graph", False)
-    state["graph_type"] = decision.get("graph_type", "none")
-    state["graph_reason"] = decision.get("reason", "No reasoning provided.")
-    
-    return state
-
-
-def viz_agent(state: AgentState) -> AgentState:
-    """Generate a graph visualization from query results using LLM-generated Plotly code"""
-    query_result = state["query_result"]
-    graph_type = state["graph_type"]
-    question = state["question"]
-    
-    try:
-        # Parse query results
-        results = json.loads(query_result)
-        if not results or len(results) == 0:
-            state["graph_json"] = ""
-            return state
-        
-        # Convert to DataFrame for context
-        df = pd.DataFrame(results)
-        columns = df.columns.tolist()
-        sample_data = df.head(5).to_dict('records')
-        
-        # Generate Plotly code using LLM
-        prompt = f"""Generate Python code using Plotly to visualize the following data.
-
-Question: {question}
-Graph Type: {graph_type}
-Columns: {columns}
-Sample Data (first 5 rows): {json.dumps(sample_data, indent=2)}
-Total Rows: {len(df)}
-
-Requirements:
-1. Use plotly.graph_objects or plotly.express
-2. The data is already loaded as 'df' (a pandas DataFrame)
-3. Create an appropriate {graph_type} chart
-4. Limit data to top 20 rows if there are many rows
-5. Add proper titles, labels, and formatting
-6. The figure variable must be named 'fig'
-7. Return ONLY the Python code, no explanations or markdown
-8. Do NOT include any import statements
-9. Do NOT include code to show the figure (no fig.show())
-10. Make the visualization visually appealing with appropriate colors and layout
-11. Update the layout for better interactivity (hover info, responsive sizing)
-
-Generate the Plotly code:"""
-
-        response = completion(
-            model=DEFAULT_MODEL,
-            messages=[
-                {"role": "system", "content": AGENT_CONFIGS["viz_agent"]["system_prompt"]},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.3
-        )
-        
-        plotly_code = response.choices[0].message.content.strip()
-        # Remove markdown code blocks if present
-        plotly_code = plotly_code.replace("```python", "").replace("```", "").strip()
-        
-        # Prepare execution environment
-        exec_globals = {
-            'df': df,
-            'pd': pd,
-            'json': json
-        }
-        
-        # Import plotly dynamically
-        try:
-            import plotly.graph_objects as go
-            import plotly.express as px
-            exec_globals['go'] = go
-            exec_globals['px'] = px
-        except ImportError:
-            print("Plotly not installed. Installing...")
-            import subprocess
-            subprocess.check_call(['pip', 'install', 'plotly'])
-            import plotly.graph_objects as go
-            import plotly.express as px
-            exec_globals['go'] = go
-            exec_globals['px'] = px
-        
-        # Execute the generated code
-        exec(plotly_code, exec_globals)
-        
-        # Get the figure object
-        fig = exec_globals.get('fig')
-        
-        if fig is None:
-            raise ValueError("Generated code did not create a 'fig' variable")
-        
-        # Export figure as JSON for Chainlit's Plotly element
-        graph_json = fig.to_json()
-        state["graph_json"] = graph_json
-        
-    except Exception as e:
-        print(f"Graph generation error: {e}")
-        print(f"Generated code:\n{plotly_code if 'plotly_code' in locals() else 'No code generated'}")
-        state["graph_json"] = ""
-    
-    return state
-
-
-def should_retry(state: AgentState) -> str:
-    """Decide whether to retry after an error"""
+def analysis_agent(state: AgentState) -> dict:
+    """Explain the rows in plain words."""
     if state.get("error"):
-        iteration = state.get("iteration", 0)
-        if iteration <= 3:
-            return "retry"
-        else:
-            return "end"
-    return "success"
+        return {
+            "final_answer": "Sorry, I could not write SQL that works for this question. "
+            f"The last error was: {state['error']}"
+        }
+    prompt = f"""Original question: {state["question"]}
+
+SQL query used: {state["sql_query"]}
+
+Query results:
+{state["query_result"]}
+
+Give a clear, short answer to the original question based only on these results.
+If the results contain numbers, present them clearly.
+If there are several queries, answer each part of the question in its own bullet point."""
+
+    reply = llm.chat(prompt, system=AGENT_CONFIGS["analysis_agent"]["system_prompt"])
+    return {"final_answer": reply.text.strip()}
 
 
-def should_generate_graph(state: AgentState) -> str:
-    """Decide whether to generate a graph"""
-    if state.get("needs_graph", False):
-        return "viz_agent"
-    return "skip_graph"
+def decide_graph_need(state: AgentState) -> dict:
+    """Ask the model if a chart helps, which kind, and which two columns to plot."""
+    try:
+        rows = json.loads(state.get("query_result") or "null")
+    except json.JSONDecodeError:
+        rows = None
+    if not isinstance(rows, list) or len(rows) < 2 or "rows" in rows[0]:
+        return {"needs_graph": False, "graph_type": "none", "graph_reason": "Fewer than two rows to plot."}
+
+    prompt = f"""Would a chart help the user understand these results?
+
+Question: {state["question"]}
+Columns: {list(rows[0])}
+First rows: {json.dumps(rows[:5])}
+
+Use a line chart for trends over time, a bar chart to compare groups, a pie chart for shares
+of a whole, and a scatter plot for two numbers. A single number needs no chart.
+Pick x_column and y_column from the columns above. y_column must hold numbers."""
+
+    plan = llm.chat(
+        prompt, system=AGENT_CONFIGS["chart_agent"]["system_prompt"], schema=ChartPlan
+    ).data
+    return {
+        "needs_graph": plan.needs_graph and plan.graph_type != "none",
+        "graph_type": plan.graph_type,
+        "x_column": plan.x_column,
+        "y_column": plan.y_column,
+        "graph_reason": plan.reason,
+    }
+
+
+def make_chart(rows: list[dict], kind: str, x: str, y: str, title: str):
+    """Draw a chart with fixed code. The model only picks the kind and the columns."""
+    frame = pd.DataFrame(rows).head(20)
+    if x not in frame.columns or y not in frame.columns:
+        raise ValueError(f"Unknown column: {x!r} or {y!r}")
+    if kind == "pie":
+        return px.pie(frame, names=x, values=y, title=title)
+    draw = {"bar": px.bar, "line": px.line, "scatter": px.scatter}[kind]
+    return draw(frame, x=x, y=y, title=title)
+
+
+def draw_chart(state: AgentState) -> dict:
+    rows = json.loads(state["query_result"])
+    try:
+        figure = make_chart(
+            rows, state["graph_type"], state["x_column"], state["y_column"], state["question"]
+        )
+    except (ValueError, KeyError) as error:
+        return {"graph_json": "", "graph_reason": f"No chart: {error}"}
+    return {"graph_json": figure.to_json()}
 
 
 def check_scope(state: AgentState) -> str:
-    """Check if question is in scope to continue processing"""
-    if state.get("is_in_scope", True):
-        return "in_scope"
-    return "out_of_scope"
+    return "in_scope" if state.get("is_in_scope") else "out_of_scope"
 
 
-# Build the LangGraph workflow
+def check_approval(state: AgentState) -> str:
+    return "approved" if state.get("approved") else "rejected"
+
+
+def should_retry(state: AgentState) -> str:
+    if not state.get("error"):
+        return "success"
+    return "retry" if state.get("iteration", 0) < MAX_ATTEMPTS else "give_up"
+
+
+def should_generate_graph(state: AgentState) -> str:
+    return "draw_chart" if state.get("needs_graph") else "skip_graph"
+
+
 def create_text2sql_graph():
-    """Create the LangGraph state graph for Text2SQL with graph generation"""
-    
     workflow = StateGraph(AgentState)
-    
-    # Add nodes
+
     workflow.add_node("guardrails_agent", guardrails_agent)
+    workflow.add_node("find_examples", find_examples)
     workflow.add_node("sql_agent", sql_agent)
+    workflow.add_node("approve_sql", approve_sql)
     workflow.add_node("execute_sql", execute_sql)
-    workflow.add_node("analysis_agent", analysis_agent)
     workflow.add_node("error_agent", error_agent)
+    workflow.add_node("analysis_agent", analysis_agent)
     workflow.add_node("decide_graph_need", decide_graph_need)
-    workflow.add_node("viz_agent", viz_agent)
-    
-    # Add edges - start with guardrails check
+    workflow.add_node("draw_chart", draw_chart)
+
     workflow.set_entry_point("guardrails_agent")
-    
-    # Conditional edge from guardrails - only proceed if in scope
     workflow.add_conditional_edges(
-        "guardrails_agent",
-        check_scope,
-        {
-            "in_scope": "sql_agent",
-            "out_of_scope": END
-        }
+        "guardrails_agent", check_scope, {"in_scope": "find_examples", "out_of_scope": END}
     )
-    
-    workflow.add_edge("sql_agent", "execute_sql")
-    
-    # Conditional edge based on execution success
+    workflow.add_edge("find_examples", "sql_agent")
+    workflow.add_edge("sql_agent", "approve_sql")
+    workflow.add_conditional_edges(
+        "approve_sql", check_approval, {"approved": "execute_sql", "rejected": END}
+    )
     workflow.add_conditional_edges(
         "execute_sql",
         should_retry,
-        {
-            "success": "analysis_agent",
-            "retry": "error_agent",
-            "end": "analysis_agent"
-        }
+        {"success": "analysis_agent", "retry": "error_agent", "give_up": "analysis_agent"},
     )
-    
-    workflow.add_edge("error_agent", "execute_sql")
+    workflow.add_edge("error_agent", "approve_sql")
     workflow.add_edge("analysis_agent", "decide_graph_need")
-    
-    # Conditional edge for graph generation
     workflow.add_conditional_edges(
-        "decide_graph_need",
-        should_generate_graph,
-        {
-            "viz_agent": "viz_agent",
-            "skip_graph": END
-        }
+        "decide_graph_need", should_generate_graph, {"draw_chart": "draw_chart", "skip_graph": END}
     )
-    
-    workflow.add_edge("viz_agent", END)
-    
-    return workflow.compile()
+    workflow.add_edge("draw_chart", END)
+
+    return workflow.compile(checkpointer=InMemorySaver())
 
 
-# Create the compiled graph
 text2sql_graph = create_text2sql_graph()
+NODES = set(text2sql_graph.get_graph().nodes) - {"__start__", "__end__"}
 
 
-def generate_graph_visualization(output_path: str = "text2sql_workflow.png") -> str:
-    """
-    Generate a PNG visualization of the LangGraph workflow.
-    
-    Args:
-        output_path: Path where the PNG file will be saved (default: "text2sql_workflow.png")
-    
-    Returns:
-        str: Path to the generated PNG file
-    """
+def new_config() -> dict:
+    """Each question gets its own thread, so the checkpointer can pause and resume it."""
+    return {"configurable": {"thread_id": str(uuid.uuid4())}, "recursion_limit": 50}
+
+
+def pending_sql(config: dict) -> dict | None:
+    """The SQL waiting for approval, or None when the graph is not paused."""
+    snapshot = text2sql_graph.get_state(config)
+    return snapshot.interrupts[0].value if snapshot.interrupts else None
+
+
+def final_state(config: dict) -> dict:
+    return text2sql_graph.get_state(config).values
+
+
+async def stream_steps(graph_input, config: dict):
+    """Yield one event when each node starts and one when it ends."""
+    async for event in text2sql_graph.astream_events(graph_input, config, version="v2"):
+        name = event["name"]
+        if name not in NODES or event["metadata"].get("langgraph_node") != name:
+            continue
+        if event["event"] == "on_chain_start":
+            yield {"type": "node_start", "node": name}
+        elif event["event"] == "on_chain_end":
+            yield {"type": "node_end", "node": name, "output": event["data"].get("output") or {}}
+
+
+def ask(question: str, approve) -> dict:
+    """Run one question. approve(sql) returns True to run the SQL, False to stop."""
+    config = new_config()
+    graph_input = {"question": question, "iteration": 0}
+    for _ in range(MAX_ATTEMPTS + 1):
+        text2sql_graph.invoke(graph_input, config)
+        pending = pending_sql(config)
+        if pending is None:
+            break
+        graph_input = Command(resume=approve(pending["sql"]))
+    return final_state(config)
+
+
+def approve_in_terminal(sql: str) -> bool:
+    print(f"\nThe agent wants to run this SQL:\n\n{sql}\n")
+    return input("Run it? [y/N] ").strip().lower() in ("y", "yes")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Ask the e-commerce database one question.")
+    parser.add_argument("question")
+    parser.add_argument("--yes", action="store_true", help="run the SQL without asking first")
+    args = parser.parse_args()
+
+    approve = (lambda sql: True) if args.yes else approve_in_terminal
     try:
-        # Get the graph visualization
-        graph_image = text2sql_graph.get_graph().draw_mermaid_png()
-        
-        # Save to file
-        with open(output_path, "wb") as f:
-            f.write(graph_image)
-        
-        print(f"Graph visualization saved to: {output_path}")
-        return output_path
-        
-    except Exception as e:
-        print(f"Error generating graph visualization: {e}")
-        print("Make sure you have 'pygraphviz' or 'grandalf' installed:")
-        print("  pip install pygraphviz")
-        print("  or")
-        print("  pip install grandalf")
-        return None
-
-
-async def process_question_stream(question: str):
-    """
-    Process a natural language question and stream node execution events.
-    This is an async generator that yields node events for debugging visualization.
-    
-    Yields:
-        dict: Event with type ('node_start', 'node_end', 'error', 'final') and data
-    """
-    initial_state = AgentState(
-        question=question,
-        sql_query="",
-        query_result="",
-        final_answer="",
-        error="",
-        iteration=0,
-        needs_graph=False,
-        graph_type="",
-        graph_json="",
-        is_in_scope=True,
-        guardrails_reason="",
-        sql_reason="",
-        graph_reason=""
-    )
-    
-    current_state = initial_state.copy()
-    
-    try:
-        # Stream events from the graph
-        async for event in text2sql_graph.astream_events(
-            initial_state,
-            config={"recursion_limit": 50},
-            version="v1"
-        ):
-            event_type = event.get("event")
-            
-            # Node start event
-            if event_type == "on_chain_start":
-                node_name = event.get("name", "")
-                if node_name in ["guardrails_agent", "sql_agent", "execute_sql", "analysis_agent", 
-                               "error_agent", "decide_graph_need", "viz_agent"]:
-                    yield {
-                        "type": "node_start",
-                        "node": node_name,
-                        "input": current_state
-                    }
-            
-            # Node end event
-            elif event_type == "on_chain_end":
-                node_name = event.get("name", "")
-                if node_name in ["guardrails_agent", "sql_agent", "execute_sql", "analysis_agent", 
-                               "error_agent", "decide_graph_need", "viz_agent"]:
-                    output = event.get("data", {}).get("output", {})
-                    if output:
-                        current_state.update(output)
-                        yield {
-                            "type": "node_end",
-                            "node": node_name,
-                            "output": output,
-                            "state": current_state.copy()
-                        }
-        
-        # Send final result
-        yield {
-            "type": "final",
-            "result": current_state
-        }
-        
-    except Exception as e:
-        yield {
-            "type": "error",
-            "error": str(e)
-        }
+        connect_read_only().close()
+        result = ask(args.question, approve)
+    except (FileNotFoundError, llm.SetupError) as error:
+        raise SystemExit(error) from None
+    if result.get("sql_query"):
+        print(f"SQL: {result['sql_query']}")
+    print(f"Answer: {result.get('final_answer', '')}")
+    print(f"Model calls: {llm.METER.calls}, about ${llm.METER.cost_usd:.4f}")
 
 
 if __name__ == "__main__":
-    # Test the agent
-    print("=" * 80)
-    print("Text2SQL Agent - Use 'chainlit run app.py' to start the web interface")
-    print("=" * 80)
-    print("\nThis module is meant to be imported and used via the Chainlit app.")
-    print("Run: chainlit run app.py")
+    main()

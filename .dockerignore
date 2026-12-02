@@ -1,0 +1,8 @@
+.venv
+.git
+.env
+data/
+__pycache__/
+.ipynb_checkpoints/
+.chainlit/
+.files/
