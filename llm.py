@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,15 @@ PRICES = {
 }
 
 DEFAULT_CAP_USD = 1.00
+TRIES = 3
+# Errors that a short wait can fix. LiteLLM's own num_retries needs one more package, so the loop is here.
+PASSING = (
+    litellm.RateLimitError,
+    litellm.InternalServerError,
+    litellm.ServiceUnavailableError,
+    litellm.APIConnectionError,
+    litellm.Timeout,
+)
 
 
 class SpendCapReached(RuntimeError):
@@ -45,6 +55,37 @@ class SetupError(RuntimeError):
 
 class Refused(RuntimeError):
     pass
+
+
+def _keeping_strict(mapper):
+    def wrapper(config, tool):
+        mapped, server = mapper(config, tool)
+        if mapped is not None and tool.get("function", {}).get("strict"):
+            mapped["strict"] = True
+        return mapped, server
+
+    wrapper.keeps_strict = True
+    return wrapper
+
+
+def _patch_strict() -> bool:
+    """LiteLLM drops a tool's `strict` flag on the way to Claude. Put it back.
+
+    This reaches into a private LiteLLM function. An upgrade can move it, and then
+    a strict tool raises SetupError instead of losing the flag without a word.
+    """
+    try:
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        mapper = AnthropicConfig._map_tool_helper
+    except (ImportError, AttributeError):
+        return False
+    if not getattr(mapper, "keeps_strict", False):
+        AnthropicConfig._map_tool_helper = _keeping_strict(mapper)
+    return True
+
+
+STRICT_PATCHED = _patch_strict()
 
 
 @dataclass
@@ -221,13 +262,18 @@ def _send(call, request: dict) -> Any:
         raise SetupError("No key found. Run: cp env.example .env  then paste your key into it.")
     if model.startswith("openrouter/") and not os.getenv("OPENROUTER_API_KEY"):
         raise SetupError("This step needs OPENROUTER_API_KEY in your settings file.")
-    try:
-        return call(num_retries=2, timeout=90, **request)
-    except (litellm.NotFoundError, litellm.AuthenticationError) as error:
-        raise SetupError(
-            f"The provider refused the model '{model}' or your key. "
-            "Check the model and the key in your settings file."
-        ) from error
+    for attempt in range(1, TRIES + 1):
+        try:
+            return call(timeout=90, **request)
+        except (litellm.NotFoundError, litellm.AuthenticationError) as error:
+            raise SetupError(
+                f"The provider refused the model '{model}' or your key. "
+                "Check the model and the key in your settings file."
+            ) from error
+        except PASSING:
+            if attempt == TRIES:
+                raise
+            time.sleep(2**attempt)
 
 
 def _cached(usage: Any) -> int:
@@ -267,6 +313,12 @@ def _metered(call):
             # Current Claude models reject sampling settings.
             request.pop("temperature", None)
             request.pop("top_p", None)
+            tools = request.get("tools") or []
+            if not STRICT_PATCHED and any(t.get("function", {}).get("strict") for t in tools):
+                raise SetupError(
+                    "This LiteLLM version would drop the strict flag of your tool. "
+                    "Run uv sync to get the locked version."
+                )
         if model == HAIKU and not request.keys() & {"thinking", "reasoning_effort"}:
             # Short answers, low cost. The other Claude models reject this setting.
             request["thinking"] = {"type": "disabled"}
