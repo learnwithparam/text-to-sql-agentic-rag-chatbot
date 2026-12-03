@@ -1,6 +1,7 @@
 """The one offline gate for a workshop repo: plain English, one model file, a page that matches."""
 
 # Copied from curriculum/workshop-kit. Edit it there, then sync it.
+import ast
 import fnmatch
 import json
 import re
@@ -175,11 +176,30 @@ def code_problems(code: str) -> list[str]:
     return found
 
 
+def field_problems(code: str) -> list[str]:
+    """Claude refuses a structured answer with a field named thinking beside a step-by-step prompt."""
+    try:
+        tree = ast.parse(re.sub(r"^\s*[%!].*$", "", code, flags=re.M))
+    except SyntaxError:
+        return []
+    shapes = (
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and any("BaseModel" in ast.unparse(base) for base in node.bases)
+    )
+    named = any(
+        isinstance(line, ast.AnnAssign) and getattr(line.target, "id", "") == "thinking"
+        for shape in shapes for line in shape.body
+    )
+    return ['a model field named "thinking": Claude can refuse it, so name it "reasoning"'] if named else []
+
+
 def notebook_problems(path: Path) -> list[str]:
     metadata, cells = cells_of(path)
     code = "\n".join(source for kind, source, _ in cells if kind == "code")
     pages = "\n\n".join(source for kind, source, _ in cells if kind == "markdown")
     found = english_problems(pages) + code_problems(code)
+    # one cell at a time: a cell that does not parse must not hide the others
+    found += sorted({p for kind, source, _ in cells if kind == "code" for p in field_problems(source)})
     if re.search(r"^\s*[%!]\s*(?:uv\s+)?pip\s", code, re.M):
         found.append("pip install cell: add the package to pyproject.toml instead")
     if re.search(r"(?<![\w.])input\(", code):
@@ -306,7 +326,7 @@ def problems(root: Path) -> list[str]:
         if path.suffix == ".md":
             here += english_problems(text) + link_problems(root, path, text)
         if path.suffix == ".py" and relative not in ("llm.py", "scripts/check.py"):
-            here += code_problems(text)
+            here += code_problems(text) + field_problems(text)
         if path.suffix == ".ipynb":
             text = "\n".join(source for _, source, _ in cells_of(path)[1])
         if path.suffix in (".md", ".py", ".ipynb") and relative != "scripts/check.py" and EM_DASH in text:
